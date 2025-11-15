@@ -1,0 +1,263 @@
+"""
+Database connection and utilities for Oracle
+"""
+import oracledb
+from typing import Optional, List, Dict, Any
+import asyncio
+from functools import wraps
+
+from backend.config import settings
+
+_connection_pool: Optional[oracledb.ConnectionPool] = None
+
+def get_oracle_connection_string() -> str:
+    """Build Oracle connection string"""
+    return f"{settings.ORACLE_USER}/{settings.ORACLE_PASSWORD}@{settings.oracle_dsn}"
+
+async def get_db_connection():
+    """
+    Get database connection from pool (synchronous function wrapped for async use)
+    """
+    global _connection_pool
+    
+    if _connection_pool is None:
+        try:
+            # Try to use thin mode first (no Instant Client needed)
+            # This works for both local and cloud connections
+            try:
+                oracledb.init_oracle_client(lib_dir=None)  # None = use thin mode
+            except Exception:
+                # If that fails, try with Instant Client (if available)
+                try:
+                    oracledb.init_oracle_client()
+                except Exception:
+                    # Thin mode should work even if init fails
+                    pass
+        except Exception:
+            # Thin mode will work without explicit init
+            pass
+        
+        # Create connection pool
+        _connection_pool = oracledb.create_pool(
+            user=settings.ORACLE_USER,
+            password=settings.ORACLE_PASSWORD,
+            dsn=settings.oracle_dsn,
+            min=1,
+            max=10,
+            increment=1
+        )
+    
+    # Get connection from pool (run in thread pool since oracledb is sync)
+    loop = asyncio.get_event_loop()
+    conn = await loop.run_in_executor(None, _connection_pool.acquire)
+    return conn
+
+def run_sync_db_operation(func):
+    """Decorator to run synchronous DB operations in executor"""
+    @wraps(func)
+    async def wrapper(*args, **kwargs):
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+    return wrapper
+
+@run_sync_db_operation
+def execute_query(conn: oracledb.Connection, query: str, params: Optional[Dict] = None) -> List[Dict[str, Any]]:
+    """
+    Execute SELECT query and return results as list of dictionaries
+    
+    Args:
+        conn: Oracle connection
+        query: SQL query string
+        params: Optional query parameters
+        
+    Returns:
+        List of dictionaries representing rows
+    """
+    cursor = conn.cursor()
+    try:
+        if params:
+            cursor.execute(query, params)
+        else:
+            cursor.execute(query)
+        
+        # Get column names
+        columns = [desc[0] for desc in cursor.description] if cursor.description else []
+        
+        # Fetch all results
+        rows = cursor.fetchall()
+        
+        # Convert to list of dictionaries
+        results = []
+        for row in rows:
+            row_dict = {}
+            for i, col in enumerate(columns):
+                # Handle Oracle-specific types
+                value = row[i]
+                if hasattr(value, 'read'):
+                    # LOB type
+                    value = value.read()
+                elif isinstance(value, bytes):
+                    # BLOB
+                    value = value.decode('utf-8', errors='ignore')
+                row_dict[col] = value
+            results.append(row_dict)
+        
+        return results
+    finally:
+        cursor.close()
+
+@run_sync_db_operation
+def execute_ddl(conn: oracledb.Connection, ddl: str) -> bool:
+    """
+    Execute DDL statement (CREATE, ALTER, DROP)
+    
+    Args:
+        conn: Oracle connection
+        ddl: DDL statement string
+        
+    Returns:
+        True if successful
+    """
+    cursor = conn.cursor()
+    try:
+        cursor.execute(ddl)
+        conn.commit()
+        return True
+    except Exception as e:
+        conn.rollback()
+        raise e
+    finally:
+        cursor.close()
+
+@run_sync_db_operation
+def execute_plsql(conn: oracledb.Connection, plsql_block: str) -> Dict[str, Any]:
+    """
+    Execute PL/SQL block
+    
+    Args:
+        conn: Oracle connection
+        plsql_block: PL/SQL block string
+        
+    Returns:
+        Dictionary with output variables if any
+    """
+    cursor = conn.cursor()
+    try:
+        # Execute PL/SQL block
+        cursor.execute(plsql_block)
+        conn.commit()
+        
+        # Try to fetch any output (if there are ref cursors or similar)
+        result = {"status": "success"}
+        
+        return result
+    except Exception as e:
+        conn.rollback()
+        raise e
+    finally:
+        cursor.close()
+
+async def init_database():
+    """Initialize database - create logs table if it doesn't exist"""
+    conn = await get_db_connection()
+    try:
+        create_logs_table = """
+        CREATE TABLE IF NOT EXISTS query_logs (
+            log_id NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            query_text CLOB,
+            query_type VARCHAR2(50),
+            execution_time_ms NUMBER,
+            rows_returned NUMBER,
+            explanation CLOB,
+            error_message CLOB,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+        # Oracle doesn't support IF NOT EXISTS in older versions
+        # So we'll use exception handling
+        try:
+            await execute_ddl(conn, create_logs_table.replace("IF NOT EXISTS", ""))
+        except Exception:
+            # Table might already exist
+            pass
+    finally:
+        # Return connection to pool
+        if conn:
+            loop = asyncio.get_event_loop()
+            await loop.run_in_executor(None, _connection_pool.release, conn)
+
+async def get_schema_metadata() -> Dict[str, Any]:
+    """
+    Get database schema metadata
+    
+    Returns:
+        Dictionary containing tables, columns, indexes info
+    """
+    conn = await get_db_connection()
+    try:
+        # Get tables
+        tables_query = """
+        SELECT table_name, num_rows 
+        FROM user_tables 
+        ORDER BY table_name
+        """
+        tables = await execute_query(conn, tables_query)
+        
+        # Get columns for each table (using parameterized queries to prevent SQL injection)
+        schema_info = {}
+        for table in tables:
+            table_name = table['TABLE_NAME']
+            
+            # Validate table name (alphanumeric and underscore only)
+            if not all(c.isalnum() or c == '_' for c in table_name):
+                continue
+            
+            cols_query = """
+            SELECT column_name, data_type, data_length, nullable, data_default
+            FROM user_tab_columns
+            WHERE table_name = :table_name
+            ORDER BY column_id
+            """
+            columns = await execute_query(conn, cols_query, params={'table_name': table_name})
+            
+            # Get constraints (primary keys, foreign keys)
+            pk_query = """
+            SELECT column_name
+            FROM user_cons_columns
+            WHERE constraint_name IN (
+                SELECT constraint_name
+                FROM user_constraints
+                WHERE table_name = :table_name AND constraint_type = 'P'
+            )
+            """
+            primary_keys = await execute_query(conn, pk_query, params={'table_name': table_name})
+            
+            fk_query = """
+            SELECT 
+                acc.column_name,
+                acc.constraint_name,
+                ccu.table_name AS foreign_table_name,
+                ccu.column_name AS foreign_column_name
+            FROM user_cons_columns acc
+            JOIN user_constraints ac ON acc.constraint_name = ac.constraint_name
+            JOIN user_cons_columns ccu ON ac.r_constraint_name = ccu.constraint_name
+            WHERE acc.table_name = :table_name AND ac.constraint_type = 'R'
+            """
+            foreign_keys = await execute_query(conn, fk_query, params={'table_name': table_name})
+            
+            schema_info[table_name] = {
+                'columns': columns,
+                'primary_keys': [pk['COLUMN_NAME'] for pk in primary_keys],
+                'foreign_keys': foreign_keys,
+                'num_rows': table.get('NUM_ROWS', 0)
+            }
+        
+        return {
+            'tables': list(schema_info.keys()),
+            'schema': schema_info
+        }
+    finally:
+        if conn:
+            loop = asyncio.get_event_loop()
+            await loop.run_in_executor(None, _connection_pool.release, conn)
+

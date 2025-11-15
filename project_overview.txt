@@ -1,0 +1,54 @@
+AI-Powered Oracle SQL & PL/SQL Assistant – Tech Overview
+
+Core Purpose
+- Translate natural language prompts into Oracle SQL/PL/SQL, execute them, explain results, and surface optimization tips.
+
+High-Level Architecture
+- Backend: Python 3.11+, FastAPI app in `backend/`, orchestrates LLM calls, SQL execution, logging, schema APIs.
+- Frontend: Streamlit dashboard in `frontend/app.py`, talks to the backend over HTTP.
+- Database: Oracle Database (XE locally via Docker, or any remote Oracle/OCI instance) seeded with `database/schema.sql` + `database/seed_data.sql`.
+- Orchestration: Docker/Docker Compose for backend + frontend containers, optional helper batch/PowerShell scripts to start everything.
+
+Key Technologies & Libraries
+- FastAPI, Uvicorn, Pydantic 2.x, python-dotenv for configuration management.
+- Oracle DB access via `oracledb` thin driver and async connection pool.
+- Streamlit, Requests, Pandas on the UI side.
+- AI/LLM: OpenAI GPT models (default `gpt-4`) and optional Groq-hosted Llama 3.1 (`llama-3.1-8b-instant`). Selection logic lives in `backend/config.py`/`services/llm_service.py` and prefers Groq when `GROQ_API_KEY` is present, otherwise falls back to OpenAI. If neither key is configured, the app runs in “no LLM” mode and returns graceful errors.
+- Supporting tooling: pytest + pytest-asyncio for tests, Dockerfiles for backend/frontend images, helper scripts (`start_project.ps1`, `start_everything.bat`, etc.).
+
+Environment & Secrets
+- `.env` (based on `.env.example`) holds Oracle connection info (`ORACLE_HOST/PORT/SERVICE/USER/PASSWORD`) plus `OPENAI_API_KEY` and optional `GROQ_API_KEY`.
+- `MAX_QUERY_LENGTH`, `LOG_QUERIES`, and `OPENAI_MODEL` tune behaviour.
+
+Running Locally (non-Docker)
+1. `pip install -r requirements.txt`
+2. Create `.env` with Oracle + LLM credentials.
+3. Ensure Oracle XE or another Oracle DB is reachable; run `python setup_database.py` or the SQL scripts manually.
+4. Backend: `python -m uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000`
+5. Frontend: `streamlit run frontend/app.py`
+
+Running with Docker
+- Quick path: `docker-compose up -d`
+- Individual images: `docker build -t sql-assistant-backend .` and `docker build -f Dockerfile.frontend -t sql-assistant-frontend .`
+- Helper scripts `start_project.ps1`, `start_oracle_docker.bat`, `start_everything.bat` automate Docker Desktop start, Oracle XE container, backend, and Streamlit.
+
+Oracle via Docker
+- Uses `container-registry.oracle.com/database/express:latest` tagged as `oracle-xe`.
+- Default password in scripts: `Oracle123!` (update `.env` to match).
+- Check readiness with `docker logs -f oracle-xe` until “DATABASE IS READY”.
+
+LLM Usage Notes
+- `services/llm_service.py` builds prompts for natural-language SQL, explanations, PL/SQL generator, and index suggestions.
+- Groq usage requires setting `GROQ_API_KEY` + optional `GROQ_MODEL`; otherwise `OPENAI_API_KEY` + `OPENAI_MODEL` drive calls.
+- If you want only Llama models, set `OPENAI_API_KEY` empty and configure Groq key/model in `.env`.
+
+Deployment & Access Points
+- Backend API: `http://localhost:8000` with Swagger docs at `/docs`.
+- Frontend UI: `http://localhost:8501`.
+- Health check: `/health` endpoint verifies Oracle connectivity.
+
+Next Steps & Enhancements
+- Future roadmap includes multi-DB support, analytics dashboards, auth, export features, and additional LLM providers (Anthropic or self-hosted).
+
+Use this file as a quick reference when showcasing or presenting the project.
+

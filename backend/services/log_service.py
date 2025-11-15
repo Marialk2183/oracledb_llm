@@ -1,0 +1,163 @@
+"""
+Service for logging queries
+"""
+from typing import Optional
+from datetime import datetime
+from backend.database import get_db_connection, execute_ddl, execute_query
+import asyncio
+
+class LogService:
+    """Service for query logging"""
+    
+    @staticmethod
+    async def log_query(
+        query_text: str,
+        query_type: str,
+        execution_time_ms: float,
+        rows_returned: int,
+        explanation: Optional[str] = None,
+        error_message: Optional[str] = None
+    ):
+        """
+        Log query execution
+        
+        Args:
+            query_text: SQL query text
+            query_type: Type of query (SELECT, DDL, etc.)
+            execution_time_ms: Execution time in milliseconds
+            rows_returned: Number of rows returned
+            explanation: Optional explanation
+            error_message: Optional error message
+        """
+        conn = None
+        try:
+            conn = await get_db_connection()
+            
+            # Ensure logs table exists
+            await LogService._ensure_logs_table(conn)
+            
+            # Insert log entry
+            insert_query = """
+            INSERT INTO query_logs 
+            (query_text, query_type, execution_time_ms, rows_returned, explanation, error_message)
+            VALUES (:query_text, :query_type, :execution_time_ms, :rows_returned, :explanation, :error_message)
+            """
+            
+            params = {
+                'query_text': query_text[:4000],  # CLOB limit consideration
+                'query_type': query_type,
+                'execution_time_ms': execution_time_ms,
+                'rows_returned': rows_returned,
+                'explanation': explanation[:4000] if explanation else None,
+                'error_message': error_message[:4000] if error_message else None
+            }
+            
+            cursor = conn.cursor()
+            try:
+                cursor.execute(insert_query, params)
+                conn.commit()
+            finally:
+                cursor.close()
+        except Exception as e:
+            # Log errors silently - don't break main flow
+            print(f"Failed to log query: {str(e)}")
+        finally:
+            if conn:
+                from backend.database import _connection_pool
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(None, _connection_pool.release, conn)
+    
+    @staticmethod
+    async def get_logs(limit: int = 50) -> list:
+        """
+        Get query logs
+        
+        Args:
+            limit: Maximum number of logs to return
+            
+        Returns:
+            List of log entries
+        """
+        conn = None
+        try:
+            conn = await get_db_connection()
+            
+            query = """
+            SELECT 
+                log_id,
+                query_text,
+                query_type,
+                execution_time_ms,
+                rows_returned,
+                explanation,
+                error_message,
+                created_at
+            FROM query_logs
+            ORDER BY created_at DESC
+            FETCH FIRST :limit ROWS ONLY
+            """
+            
+            cursor = conn.cursor()
+            try:
+                cursor.execute(query, {'limit': limit})
+                
+                columns = [desc[0] for desc in cursor.description]
+                rows = cursor.fetchall()
+                
+                results = []
+                for row in rows:
+                    row_dict = {}
+                    for i, col in enumerate(columns):
+                        value = row[i]
+                        if hasattr(value, 'read'):
+                            value = value.read()
+                        row_dict[col] = value
+                    results.append(row_dict)
+                
+                return results
+            finally:
+                cursor.close()
+        except Exception as e:
+            # If table doesn't exist, return empty list
+            if "table or view does not exist" in str(e).lower():
+                return []
+            raise e
+        finally:
+            if conn:
+                from backend.database import _connection_pool
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(None, _connection_pool.release, conn)
+    
+    @staticmethod
+    async def _ensure_logs_table(conn):
+        """Ensure logs table exists"""
+        try:
+            # Check if table exists
+            check_query = """
+            SELECT COUNT(*) FROM user_tables WHERE table_name = 'QUERY_LOGS'
+            """
+            cursor = conn.cursor()
+            try:
+                cursor.execute(check_query)
+                exists = cursor.fetchone()[0] > 0
+                if not exists:
+                    create_table = """
+                    CREATE TABLE query_logs (
+                        log_id NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        query_text CLOB,
+                        query_type VARCHAR2(50),
+                        execution_time_ms NUMBER,
+                        rows_returned NUMBER,
+                        explanation CLOB,
+                        error_message CLOB,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                    cursor.execute(create_table)
+                    conn.commit()
+            finally:
+                cursor.close()
+        except Exception:
+            # Table might already exist or other error
+            pass
+
